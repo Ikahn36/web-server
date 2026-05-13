@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Register{% endblock %}
+{% block content %}
+  <h1>Create account</h1>
+  {% if error %}<p style="color:red">{{ error }}</p>{% endif %}
+  <form method="post" action="/register">
+    <p>
+      <label>Username<br><input type="text" name="username" required autofocus size="40"></label>
+    </p>
+    <p>
+      <label>Password (min 8 chars)<br><input type="password" name="password" required size="40"></label>
+    </p>
+    <p><button type="submit">Register</button></p>
+  </form>
+  <p>Already have an account? <a href="/login">Log in</a></p>
+{% endblock %}

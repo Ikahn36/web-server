@@ -3,13 +3,16 @@
 {% block content %}
   <h1>{{ bookmark.title }}</h1>
   <dl>
-    <dt>ID</dt>    <dd>{{ bookmark.id }}</dd>
-    <dt>URL</dt>   <dd><a href="{{ bookmark.url }}">{{ bookmark.url }}</a></dd>
-    <dt>Tags</dt>  <dd>{{ bookmark.tags | join(", ") if bookmark.tags else "-" }}</dd>
+    <dt>ID</dt>      <dd>{{ bookmark.id }}</dd>
+    <dt>URL</dt>     <dd><a href="{{ bookmark.url }}">{{ bookmark.url }}</a></dd>
+    <dt>Tags</dt>    <dd>{{ bookmark.tags | join(", ") if bookmark.tags else "-" }}</dd>
+    <dt>Owner</dt>   <dd>{{ bookmark.owner_name }}</dd>
   </dl>
+  {% if current_user and current_user.id == bookmark.user_id %}
   <p>
-    <a href="/bookmarks/{{ bookmark.id }}/edit">Update</a>
+    <a href="/bookmarks/{{ bookmark.id }}/edit">Edit</a>
     |
     <a href="/bookmarks/{{ bookmark.id }}/delete">Delete</a>
   </p>
+  {% endif %}
 {% endblock %}

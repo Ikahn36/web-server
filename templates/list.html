@@ -9,10 +9,11 @@
       <a href="/bookmarks/{{ bm.id }}">{{ bm.title }}</a>
       -- <code>{{ bm.url }}</code>
       {% if bm.tags %}<em>({{ bm.tags | join(", ") }})</em>{% endif %}
+      <small>by {{ bm.owner_name }}</small>
     </li>
     {% endfor %}
   </ul>
   {% else %}
-  <p>No bookmarks yet. <a href="/bookmarks/new">Create one?</a></p>
+  <p>No bookmarks yet.{% if current_user %} <a href="/bookmarks/new">Create one?</a>{% endif %}</p>
   {% endif %}
 {% endblock %}

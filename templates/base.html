@@ -2,7 +2,17 @@
 <html>
 <head><meta charset="utf-8"><title>{% block title %}Bookmarks{% endblock %}</title></head>
 <body>
-  <nav><a href="/bookmarks">All bookmarks</a> | <a href="/bookmarks/new">+ New</a></nav>
+  <nav>
+    <a href="/bookmarks">All bookmarks</a>
+    {% if current_user %}
+      | <a href="/bookmarks/new">+ New</a>
+      | Logged in as <strong>{{ current_user.username }}</strong>
+      | <form method="post" action="/logout" style="display:inline"><button type="submit">Log out</button></form>
+    {% else %}
+      | <a href="/login">Log in</a>
+      | <a href="/register">Register</a>
+    {% endif %}
+  </nav>
   <hr>
   {% block content %}{% endblock %}
 </body>

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::error::Error;
 use std::sync::Arc;
 
 use axum::{
@@ -11,6 +12,8 @@ use axum::{
 use minijinja::{Environment, context};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 // Data model
 
@@ -40,14 +43,126 @@ struct UpdateBookmarkForm {
 
 // Application state
 
+#[derive(Clone)]
+struct Model {
+    pool: SqlitePool,
+}
+
+impl Model {
+    async fn get_all_bookmarks(&self) -> Result<Vec<Bookmark>> {
+        let bookmarks =
+            sqlx::query_as::<_, (u64, String, String)>("select id, url, title from bookmark")
+                .fetch_all(&self.pool)
+                .await?;
+
+        let links = sqlx::query_as::<_, (u64, u64)>(
+            r"SELECT bookmark_id, tag_id FROM bookmark_tag"
+        )
+            .fetch_all(&self.pool)
+            .await?;
+
+        let tags = sqlx::query_as::<_, (u64, String)>(
+            r"SELECT id, name FROM tag WHERE id IN (SELECT tag_id FROM bookmark_tag)",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+
+        let mut tags_by_bookmark: HashMap<u64, Vec<String>> = HashMap::new();
+        for (bookmark_id, tag_id) in &links {
+            if let Some(name) = tags.get(tag_id) {
+                tags_by_bookmark
+                    .entry(*bookmark_id)
+                    .or_default()
+                    .push(name.clone());
+            }
+        }
+
+        let mut bookmarks: Vec<_> = bookmarks
+            .into_iter()
+            .map(|(id, url, title)| Bookmark {
+                id,
+                url,
+                title,
+                tags: tags_by_bookmark.remove(&id).unwrap_or_default(),
+            })
+            .collect();
+        bookmarks.sort_by_key(|b| b.id);
+
+        Ok(bookmarks)
+    }
+
+    async fn get_bookmark_from_id(&self, id: u64) -> Result<Option<Bookmark>> {
+        let Some((id, url, title)) = sqlx::query_as::<_, (u64, String, String)>(
+            "select id, url, title from bookmark where id = ?",
+        )
+        .bind(id as i64)
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+
+        let tags = sqlx::query_scalar::<_, String>(
+            r"select tag.name from tag, bookmark_tag bt
+              where tag.id = bt.tag_id and bt.bookmark_id = ?",
+        )
+        .bind(id as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(Some(Bookmark {
+            id,
+            url,
+            title,
+            tags,
+        }))
+    }
+
+    async fn create_bookmark(&self, url: String, title: String, tags: Vec<String>) -> Result<i64> {
+        let mut trans = self.pool.begin().await?;
+
+        let bookmark_id = sqlx::query_scalar::<_, i64>(
+            r"INSERT INTO bookmark (url, title) VALUES (?, ?) RETURNING id",
+        )
+        .bind(url)
+        .bind(title)
+        .fetch_one(&mut *trans)
+        .await?;
+
+        // create the tags
+        let placeholders = vec!["(?)"; tags.len()].join(", ");
+        let query_text = format!(r"insert or ignore into tag (name) values {placeholders}");
+        let insert_query = tags
+            .iter()
+            .fold(sqlx::query(&query_text), |query, tag| query.bind(tag));
+        insert_query.execute(&mut *trans).await?;
+
+        // create the links
+        let placeholders = vec!["?"; tags.len()].join(", ");
+        let link_tags = format!(
+            r"INSERT INTO bookmark_tag (bookmark_id, tag_id)
+              SELECT ?, tag.id FROM tag WHERE tag.name IN ({placeholders})"
+        );
+        let mut q = sqlx::query(&link_tags).bind(bookmark_id);
+        for tag in tags {
+            q = q.bind(tag);
+        }
+        q.execute(&mut *trans).await?;
+
+        trans.commit().await?;
+
+        Ok(bookmark_id)
+    }
+}
+
 /// Everything handlers need: the data store **and** the template engine.
 ///
 /// We wrap the Environment in an Arc so it can be shared cheaply across
 /// tasks.  It's immutable after setup, so no Mutex needed.
 #[derive(Clone)]
 struct AppState {
-    // the bookmark store is now a database connection
-    store: SqlitePool,
+    model: Model,
     templates: Arc<Environment<'static>>,
 }
 
@@ -86,6 +201,9 @@ fn build_templates() -> Environment<'static> {
     env.add_template("new.html", include_str!("../templates/new.html"))
         .unwrap();
 
+    env.add_template("404.html", include_str!("../templates/404.html"))
+        .unwrap();
+
     env.add_template("edit.html", include_str!("../templates/edit.html"))
         .unwrap();
 
@@ -111,52 +229,9 @@ fn render(env: &Environment, name: &str, ctx: minijinja::Value) -> Response {
 
 // Handlers
 
-// helper for list bookmarks so we can consolidate DB errors
-async fn get_all_bookmarks(pool: &SqlitePool) -> sqlx::Result<Vec<Bookmark>> {
-    let bookmarks =
-        sqlx::query_as::<_, (u64, String, String)>("select id, url, title from bookmark")
-            .fetch_all(pool)
-            .await?;
-
-    let links = sqlx::query_as::<_, (u64, u64)>(r"SELECT bookmark_id, tag_id FROM bookmark_tag")
-        .fetch_all(pool)
-        .await?;
-
-    let tags = sqlx::query_as::<_, (u64, String)>(
-        r"SELECT id, name FROM tag WHERE id IN (SELECT tag_id FROM bookmark_tag)",
-    )
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect::<HashMap<_, _>>();
-
-    let mut tags_by_bookmark: HashMap<u64, Vec<String>> = HashMap::new();
-    for (bookmark_id, tag_id) in &links {
-        if let Some(name) = tags.get(tag_id) {
-            tags_by_bookmark
-                .entry(*bookmark_id)
-                .or_default()
-                .push(name.clone());
-        }
-    }
-
-    let mut bookmarks: Vec<_> = bookmarks
-        .into_iter()
-        .map(|(id, url, title)| Bookmark {
-            id,
-            url,
-            title,
-            tags: tags_by_bookmark.remove(&id).unwrap_or_default(),
-        })
-        .collect();
-    bookmarks.sort_by_key(|b| b.id);
-
-    Ok(bookmarks)
-}
-
 /// GET /bookmarks
 async fn list_bookmarks(State(state): State<AppState>) -> Response {
-    let Ok(bookmarks) = get_all_bookmarks(&state.store).await else {
+    let Ok(bookmarks) = state.model.get_all_bookmarks().await else {
         return database_error();
     };
     render(&state.templates, "list.html", context! { bookmarks })
@@ -170,34 +245,9 @@ async fn new_bookmark_form(State(state): State<AppState>) -> Response {
     render(&state.templates, "new.html", context! {})
 }
 
-async fn get_bookmark_from_id(pool: &SqlitePool, id: u64) -> sqlx::Result<Option<Bookmark>> {
-    let Some((id, url, title)) = sqlx::query_as::<_, (u64, String, String)>(
-        "select id, url, title from bookmark where id = ?",
-    )
-    .bind(id as i64)
-    .fetch_optional(pool)
-    .await?
-    else {
-        return Ok(None);
-    };
-
-    let tags = sqlx::query_scalar::<_, String>(
-        "select tag.name from tag, bookmark_tag bt where tag.id = bt.tag_id and bt.bookmark_id = ?",
-    )
-    .bind(id as i64)
-    .fetch_all(pool)
-    .await?;
-    Ok(Some(Bookmark {
-        id,
-        url,
-        title,
-        tags,
-    }))
-}
-
 /// GET /bookmarks/:id
 async fn get_bookmark(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
-    match get_bookmark_from_id(&state.store, id).await {
+    match state.model.get_bookmark_from_id(id).await {
         Err(_) => database_error(),
         Ok(Some(bm)) => render(&state.templates, "detail.html", context! { bookmark => bm }),
         Ok(None) => (
@@ -216,14 +266,13 @@ async fn create_bookmark_impl(
     tags: Vec<String>,
 ) -> sqlx::Result<i64> {
     // TODO: transactions
-    let mut trans = pool.begin().await?;
 
     let bookmark_id = sqlx::query_scalar::<_, i64>(
         r"INSERT INTO bookmark (url, title) VALUES (?, ?) RETURNING id",
     )
     .bind(url)
     .bind(title)
-    .fetch_one(&mut *trans)
+    .fetch_one(pool)
     .await?;
 
     // create the tags
@@ -232,7 +281,7 @@ async fn create_bookmark_impl(
     let insert_query = tags
         .iter()
         .fold(sqlx::query(&query_text), |query, tag| query.bind(tag));
-    insert_query.execute(&mut *trans).await?;
+    insert_query.execute(pool).await?;
 
     // create the links
     let placeholders = vec!["?"; tags.len()].join(", ");
@@ -244,9 +293,8 @@ async fn create_bookmark_impl(
     for tag in tags {
         q = q.bind(tag);
     }
-    q.execute(&mut *trans).await?;
+    q.execute(pool).await?;
 
-    trans.commit().await?;
     Ok(bookmark_id)
 }
 
@@ -263,7 +311,7 @@ async fn create_bookmark(
         .filter(|t| !t.is_empty())
         .collect();
 
-    let Ok(id) = create_bookmark_impl(&state.store, form.url, form.title, tags).await else {
+    let Ok(id) = state.model.create_bookmark(form.url, form.title, tags).await else {
         return database_error();
     };
 
@@ -410,7 +458,7 @@ async fn main() {
         .expect("Cannot create the schema");
 
     let state = AppState {
-        store: pool,
+        model: Model { pool },
         templates: Arc::new(build_templates()),
     };
 

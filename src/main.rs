@@ -30,6 +30,14 @@ struct CreateBookmarkForm {
     tags: Option<String>,
 }
 
+/// HTML form fields sent by the browser on POST /bookmarks/:id/edit.
+#[derive(Debug, Deserialize)]
+struct UpdateBookmarkForm {
+    url: String,
+    title: String,
+    tags: Option<String>,
+}
+
 // Application state
 
 /// Everything handlers need: the data store **and** the template engine.
@@ -76,6 +84,9 @@ fn build_templates() -> Environment<'static> {
         .unwrap();
 
     env.add_template("new.html", include_str!("../templates/new.html"))
+        .unwrap();
+
+    env.add_template("edit.html", include_str!("../templates/edit.html"))
         .unwrap();
 
     env
@@ -205,13 +216,14 @@ async fn create_bookmark_impl(
     tags: Vec<String>,
 ) -> sqlx::Result<i64> {
     // TODO: transactions
+    let mut trans = pool.begin().await?;
 
     let bookmark_id = sqlx::query_scalar::<_, i64>(
         r"INSERT INTO bookmark (url, title) VALUES (?, ?) RETURNING id",
     )
     .bind(url)
     .bind(title)
-    .fetch_one(pool)
+    .fetch_one(&mut *trans)
     .await?;
 
     // create the tags
@@ -220,7 +232,7 @@ async fn create_bookmark_impl(
     let insert_query = tags
         .iter()
         .fold(sqlx::query(&query_text), |query, tag| query.bind(tag));
-    insert_query.execute(pool).await?;
+    insert_query.execute(&mut *trans).await?;
 
     // create the links
     let placeholders = vec!["?"; tags.len()].join(", ");
@@ -232,8 +244,9 @@ async fn create_bookmark_impl(
     for tag in tags {
         q = q.bind(tag);
     }
-    q.execute(pool).await?;
+    q.execute(&mut *trans).await?;
 
+    trans.commit().await?;
     Ok(bookmark_id)
 }
 
@@ -257,12 +270,129 @@ async fn create_bookmark(
     Redirect::to(&format!("/bookmarks/{id}")).into_response()
 }
 
+/// GET /bookmarks/:id/edit
+async fn edit_bookmark_form(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
+    match get_bookmark_from_id(&state.store, id).await {
+        Err(_) => database_error(),
+        Ok(Some(bm)) => {
+            let tags = bm.tags.join(", ");
+            render(
+                &state.templates,
+                "edit.html",
+                context! { bookmark => bm, tags => tags },
+            )
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Html("bookmark not found".to_string())).into_response(),
+    }
+}
+
+// helper for updating a bookmark and its links atomically
+async fn update_bookmark_impl(
+    pool: &SqlitePool,
+    id: u64,
+    url: String,
+    title: String,
+    tags: Vec<String>,
+) -> sqlx::Result<bool> {
+    let mut trans = pool.begin().await?;
+
+    let update_result = sqlx::query("update bookmark set url = ?, title = ? where id = ?")
+        .bind(url)
+        .bind(title)
+        .bind(id as i64)
+        .execute(&mut *trans)
+        .await?;
+
+    if update_result.rows_affected() == 0 {
+        trans.rollback().await?;
+        return Ok(false);
+    }
+
+    sqlx::query("delete from bookmark_tag where bookmark_id = ?")
+        .bind(id as i64)
+        .execute(&mut *trans)
+        .await?;
+
+    if !tags.is_empty() {
+        let placeholders = vec!["(?)"; tags.len()].join(", ");
+        let query_text = format!(r"insert or ignore into tag (name) values {placeholders}");
+        let insert_query = tags
+            .iter()
+            .fold(sqlx::query(&query_text), |query, tag| query.bind(tag));
+        insert_query.execute(&mut *trans).await?;
+
+        let placeholders = vec!["?"; tags.len()].join(", ");
+        let link_tags = format!(
+            r"INSERT INTO bookmark_tag (bookmark_id, tag_id)
+              SELECT ?, id FROM tag WHERE name IN ({placeholders})"
+        );
+        let mut q = sqlx::query(&link_tags).bind(id as i64);
+        for tag in tags {
+            q = q.bind(tag);
+        }
+        q.execute(&mut *trans).await?;
+    }
+
+    trans.commit().await?;
+    Ok(true)
+}
+
+/// POST /bookmarks/:id/edit
+async fn update_bookmark(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    Form(form): Form<UpdateBookmarkForm>,
+) -> Response {
+    let tags: Vec<String> = form
+        .tags
+        .unwrap_or_default()
+        .split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    match update_bookmark_impl(&state.store, id, form.url, form.title, tags).await {
+        Err(_) => database_error(),
+        Ok(true) => Redirect::to(&format!("/bookmarks/{id}")).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, Html("bookmark not found".to_string())).into_response(),
+    }
+}
+
+// helper for deleting a bookmark and its links atomically
+async fn delete_bookmark_impl(pool: &SqlitePool, id: u64) -> sqlx::Result<bool> {
+    let mut trans = pool.begin().await?;
+
+    sqlx::query("delete from bookmark_tag where bookmark_id = ?")
+        .bind(id as i64)
+        .execute(&mut *trans)
+        .await?;
+
+    let result = sqlx::query("delete from bookmark where id = ?")
+        .bind(id as i64)
+        .execute(&mut *trans)
+        .await?;
+
+    trans.commit().await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// GET /bookmarks/:id/delete
+async fn delete_bookmark(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
+    match delete_bookmark_impl(&state.store, id).await {
+        Err(_) => database_error(),
+        Ok(true) => Redirect::to("/bookmarks").into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, Html("bookmark not found".to_string())).into_response(),
+    }
+}
+
 fn build_router(state: AppState) -> Router {
     // Important: `/bookmarks/new` must be registered before `/bookmarks/:id`
     // so that "new" isn't interpreted as an id parameter.
     Router::new()
         .route("/bookmarks", get(list_bookmarks).post(create_bookmark))
         .route("/bookmarks/new", get(new_bookmark_form))
+        .route("/bookmarks/{id}/edit", get(edit_bookmark_form).post(update_bookmark))
+        .route("/bookmarks/{id}/delete", get(delete_bookmark))
         .route("/bookmarks/{id}", get(get_bookmark))
         .with_state(state)
 }

@@ -7,4 +7,9 @@
     <dt>URL</dt>   <dd><a href="{{ bookmark.url }}">{{ bookmark.url }}</a></dd>
     <dt>Tags</dt>  <dd>{{ bookmark.tags | join(", ") if bookmark.tags else "-" }}</dd>
   </dl>
+  <p>
+    <a href="/bookmarks/{{ bookmark.id }}/edit">Update</a>
+    |
+    <a href="/bookmarks/{{ bookmark.id }}/delete">Delete</a>
+  </p>
 {% endblock %}

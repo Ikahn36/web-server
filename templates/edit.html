@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Edit bookmark{% endblock %}
+{% block content %}
+  <h1>Edit bookmark</h1>
+  <form method="post" action="/bookmarks/{{ bookmark.id }}/edit">
+    <p>
+      <label>
+        Title<br><input type="text" name="title" required placeholder="Title" size="60" value="{{ bookmark.title }}">
+      </label>
+    </p>
+    <p>
+      <label>
+        URL<br><input type="url" name="url" required placeholder="https://example.com" size="60" value="{{ bookmark.url }}">
+      </label>
+    </p>
+    <p>
+      <label>
+        Tags (comma-separated)<br><input type="text" name="tags" placeholder="rust, async" size="60" value="{{ tags }}">
+      </label>
+    </p>
+    <p><button type="submit">Update</button></p>
+  </form>
+{% endblock %}
